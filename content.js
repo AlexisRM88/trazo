@@ -3,7 +3,7 @@
   window.__techSnapInitialized = true;
 
   const MAX_FULLPAGE_CSS_HEIGHT = 15000;
-  const CAPTURE_QUOTA_DELAY_MS = 520;
+  const CAPTURE_QUOTA_DELAY_MS = 550;
 
   function t(key, substitutions) {
     try {
@@ -396,10 +396,8 @@
       state.galleryOpen = false;
       const vw = window.innerWidth;
       const vh = window.innerHeight;
-      const totalH = Math.min(
-        MAX_FULLPAGE_CSS_HEIGHT,
-        Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0, vh)
-      );
+      const target = detectFullPageTarget();
+      const totalH = Math.min(getMaxSafeFullPageCssHeight(), Math.max(target.totalHeight, vh));
       els.viewportDims.textContent = `${vw} × ${vh} px`;
       els.fullpageDims.textContent = `${vw} × ${totalH} px`;
     }
@@ -962,28 +960,195 @@
     await captureRect(rect, selector, 'viewport');
   }
 
+  function getMaxSafeFullPageCssHeight() {
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    return Math.min(MAX_FULLPAGE_CSS_HEIGHT, Math.floor(32000 / dpr));
+  }
+
+  function findBestInnerScrollContainer(vw, vh) {
+    const candidates = [document.body, ...document.querySelectorAll('*')];
+    let bestEl = null;
+    let bestRect = null;
+    let bestScore = 0;
+
+    for (const el of candidates) {
+      if (!el || el === document.documentElement || el === host || (host && host.contains(el))) {
+        continue;
+      }
+      if (el.scrollHeight <= el.clientHeight + 20) continue;
+      if (el.clientHeight < vh * 0.3 || el.clientWidth < vw * 0.3) continue;
+
+      const style = getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+        continue;
+      }
+      if (style.overflowY !== 'auto' && style.overflowY !== 'scroll' && style.overflowY !== 'overlay') {
+        continue;
+      }
+
+      const r = el.getBoundingClientRect();
+      const left = Math.max(0, r.left);
+      const top = Math.max(0, r.top);
+      const right = Math.min(vw, r.right);
+      const bottom = Math.min(vh, r.bottom);
+      const width = right - left;
+      const height = bottom - top;
+      if (width < vw * 0.3 || height < vh * 0.3) continue;
+
+      const scrollableDelta = el.scrollHeight - el.clientHeight;
+      const score = width * height * Math.log2(scrollableDelta + 2);
+      if (score > bestScore) {
+        bestScore = score;
+        bestEl = el;
+        bestRect = { left, top, right, bottom, width, height };
+      }
+    }
+
+    if (!bestEl || !bestRect) return null;
+
+    const totalHeight = Math.round(bestRect.top) + bestEl.scrollHeight + Math.max(0, vh - Math.round(bestRect.bottom));
+    return {
+      type: 'element',
+      el: bestEl,
+      rect: bestRect,
+      totalHeight
+    };
+  }
+
+  function detectFullPageTarget() {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const scrollingEl = document.scrollingElement || document.documentElement;
+    const htmlOverflowY = getComputedStyle(document.documentElement).overflowY;
+    const bodyOverflowY = document.body ? getComputedStyle(document.body).overflowY : 'visible';
+
+    const viewportBlocksScroll =
+      htmlOverflowY === 'hidden' ||
+      htmlOverflowY === 'clip' ||
+      (htmlOverflowY === 'visible' && (bodyOverflowY === 'hidden' || bodyOverflowY === 'clip'));
+
+    const windowScrollHeight = scrollingEl
+      ? scrollingEl.scrollHeight
+      : Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0);
+    const windowCanScroll = !viewportBlocksScroll && windowScrollHeight > vh + 4;
+
+    if (windowCanScroll && windowScrollHeight > vh + 40) {
+      return { type: 'window', el: scrollingEl, totalHeight: windowScrollHeight };
+    }
+
+    const inner = findBestInnerScrollContainer(vw, vh);
+    if (inner) return inner;
+
+    return { type: 'window', el: scrollingEl, totalHeight: Math.max(windowScrollHeight, vh) };
+  }
+
+  function getPageBackgroundColor() {
+    for (const el of [document.body, document.documentElement]) {
+      if (!el) continue;
+      const bg = getComputedStyle(el).backgroundColor;
+      if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') {
+        return bg;
+      }
+    }
+    return '#ffffff';
+  }
+
+  async function captureTabWithRetry(lastCaptureTsRef) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const now = Date.now();
+      const elapsed = now - lastCaptureTsRef.value;
+      if (lastCaptureTsRef.value > 0 && elapsed < CAPTURE_QUOTA_DELAY_MS) {
+        await sleep(CAPTURE_QUOTA_DELAY_MS - elapsed);
+      }
+      lastCaptureTsRef.value = Date.now();
+
+      const capRes = await sendRuntimeMessage({ type: 'TECHSNAP_CAPTURE_TAB' });
+      if (capRes?.ok && capRes.dataUrl) {
+        return capRes.dataUrl;
+      }
+
+      const errMsg = capRes?.error || 'Error capturando tramo de página';
+      const isQuota = /MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND|quota/i.test(errMsg);
+      if (isQuota && attempt < 2) {
+        await sleep(650);
+        continue;
+      }
+      throw new Error(errMsg);
+    }
+    throw new Error('Error capturando tramo de página');
+  }
+
   async function captureFullPage() {
     if (state.isCapturingFullPage) return;
     state.isCapturingFullPage = true;
     unpinElement();
 
-    const origX = window.scrollX;
-    const origY = window.scrollY;
-    const origScrollBehavior = document.documentElement.style.scrollBehavior;
+    const target = detectFullPageTarget();
+    const isElementTarget = target.type === 'element';
+    const origX = isElementTarget ? target.el.scrollLeft : window.scrollX;
+    const origY = isElementTarget ? target.el.scrollTop : window.scrollY;
+
+    const scrollStyleTargets = [document.documentElement, document.body];
+    if (isElementTarget && !scrollStyleTargets.includes(target.el)) {
+      scrollStyleTargets.push(target.el);
+    }
+    const savedScrollStyles = [];
+    for (const el of scrollStyleTargets) {
+      if (!el) continue;
+      savedScrollStyles.push({
+        el,
+        scrollBehavior: el.style.scrollBehavior,
+        scrollSnapType: el.style.scrollSnapType
+      });
+      el.style.scrollBehavior = 'auto';
+      el.style.scrollSnapType = 'none';
+    }
+
     const hiddenStickyEls = [];
+    let domRestored = false;
+    const restoreDOM = () => {
+      if (domRestored) return;
+      domRestored = true;
+      for (const entry of hiddenStickyEls) {
+        entry.el.style.visibility = entry.visibility;
+      }
+      if (isElementTarget) {
+        if (typeof target.el.scrollTo === 'function') {
+          target.el.scrollTo({ top: origY, left: origX, behavior: 'instant' });
+        } else {
+          target.el.scrollLeft = origX;
+          target.el.scrollTop = origY;
+        }
+      } else {
+        window.scrollTo({ top: origY, left: origX, behavior: 'instant' });
+      }
+      for (const entry of savedScrollStyles) {
+        entry.el.style.scrollBehavior = entry.scrollBehavior;
+        entry.el.style.scrollSnapType = entry.scrollSnapType;
+      }
+      host.removeAttribute('data-capturing');
+    };
+
+    const scrollToY = (y) => {
+      if (isElementTarget) {
+        if (typeof target.el.scrollTo === 'function') {
+          target.el.scrollTo({ top: y, left: origX, behavior: 'instant' });
+        } else {
+          target.el.scrollTop = y;
+        }
+      } else {
+        window.scrollTo({ top: y, left: origX, behavior: 'instant' });
+      }
+    };
+
+    const getScrollY = () => (isElementTarget ? target.el.scrollTop : window.scrollY);
 
     try {
-      document.documentElement.style.scrollBehavior = 'auto';
-
       const vw = window.innerWidth;
       const vh = window.innerHeight;
-      const rawTotalHeight = Math.max(
-        document.documentElement.scrollHeight,
-        document.body?.scrollHeight || 0,
-        vh
-      );
-      const totalHeight = Math.min(MAX_FULLPAGE_CSS_HEIGHT, rawTotalHeight);
-      const wasCapped = rawTotalHeight > MAX_FULLPAGE_CSS_HEIGHT;
+      const maxSafeCssHeight = getMaxSafeFullPageCssHeight();
+      const totalHeight = Math.min(maxSafeCssHeight, Math.max(target.totalHeight, vh));
+      const wasCapped = target.totalHeight > maxSafeCssHeight;
 
       showToast(t('toastCapturingFullpage', [String(vw), String(totalHeight)]));
 
@@ -992,29 +1157,54 @@
       await waitTwoFrames();
 
       const steps = [];
-      for (let y = 0; y < totalHeight; y += vh) {
-        steps.push(Math.min(y, Math.max(0, totalHeight - vh)));
+      let cTop = 0;
+      let cBottom = vh;
+      let cLeft = 0;
+      let cRight = vw;
+      let cVisH = vh;
+      let belowH = 0;
+
+      if (isElementTarget) {
+        cTop = Math.round(target.rect.top);
+        cBottom = Math.round(target.rect.bottom);
+        cLeft = Math.round(target.rect.left);
+        cRight = Math.round(target.rect.right);
+        cVisH = Math.max(1, cBottom - cTop);
+        belowH = Math.max(0, vh - cBottom);
+        const usableContainerH = Math.max(cVisH, totalHeight - cTop - belowH);
+        const maxContainerScroll = Math.max(0, usableContainerH - cVisH);
+        for (let y = 0; y < usableContainerH; y += cVisH) {
+          steps.push(Math.min(y, maxContainerScroll));
+        }
+      } else {
+        const maxWinScroll = Math.max(0, totalHeight - vh);
+        for (let y = 0; y < totalHeight; y += vh) {
+          steps.push(Math.min(y, maxWinScroll));
+        }
       }
-      // Deduplicate final step if exact multiple
+
+      if (steps.length === 0) steps.push(0);
       const uniqueSteps = [...new Set(steps)];
 
       let masterCanvas = null;
       let masterCtx = null;
       let scaleX = window.devicePixelRatio || 1;
       let scaleY = window.devicePixelRatio || 1;
+      let prevActualScrollY = 0;
+      let maxDrawnBottomPx = 0;
+      let lastSliceImg = null;
+      const lastCaptureTsRef = { value: 0 };
 
       for (let i = 0; i < uniqueSteps.length; i++) {
         const targetY = uniqueSteps[i];
-        window.scrollTo(0, targetY);
+        scrollToY(targetY);
         await waitTwoFrames();
-        await sleep(i === 0 ? 60 : CAPTURE_QUOTA_DELAY_MS);
+        await sleep(i === 0 ? 80 : 120);
 
-        const capRes = await sendRuntimeMessage({ type: 'TECHSNAP_CAPTURE_TAB' });
-        if (!capRes?.ok || !capRes.dataUrl) {
-          throw new Error(capRes?.error || 'Error capturando tramo de página');
-        }
+        const dataUrl = await captureTabWithRetry(lastCaptureTsRef);
+        const sliceImg = await loadImage(dataUrl);
+        lastSliceImg = sliceImg;
 
-        const sliceImg = await loadImage(capRes.dataUrl);
         if (i === 0) {
           scaleX = sliceImg.naturalWidth / vw;
           scaleY = sliceImg.naturalHeight / vh;
@@ -1022,19 +1212,57 @@
           masterCanvas.width = Math.round(vw * scaleX);
           masterCanvas.height = Math.round(totalHeight * scaleY);
           masterCtx = masterCanvas.getContext('2d');
+          masterCtx.fillStyle = getPageBackgroundColor();
+          masterCtx.fillRect(0, 0, masterCanvas.width, masterCanvas.height);
         }
 
-        const actualScrollY = window.scrollY;
-        const destY = Math.round(actualScrollY * scaleY);
-        const remainingPx = Math.max(0, masterCanvas.height - destY);
-        const drawH = Math.min(sliceImg.naturalHeight, remainingPx);
+        const actualScrollY = getScrollY();
+        if (i > 0 && Math.abs(actualScrollY - prevActualScrollY) < 2) {
+          break;
+        }
+        prevActualScrollY = actualScrollY;
 
-        if (drawH > 0) {
-          masterCtx.drawImage(
-            sliceImg,
-            0, 0, sliceImg.naturalWidth, drawH,
-            0, destY, masterCanvas.width, drawH
-          );
+        if (!isElementTarget) {
+          const destY = Math.round(actualScrollY * scaleY);
+          const remainingPx = Math.max(0, masterCanvas.height - destY);
+          const drawH = Math.min(sliceImg.naturalHeight, remainingPx);
+          if (drawH > 0) {
+            masterCtx.drawImage(
+              sliceImg,
+              0, 0, sliceImg.naturalWidth, drawH,
+              0, destY, masterCanvas.width, drawH
+            );
+            maxDrawnBottomPx = Math.max(maxDrawnBottomPx, destY + drawH);
+          }
+        } else if (i === 0) {
+          const initialBottom = uniqueSteps.length > 1
+            ? Math.round((cTop + cVisH) * scaleY)
+            : masterCanvas.height;
+          const drawH = Math.min(sliceImg.naturalHeight, initialBottom);
+          if (drawH > 0) {
+            masterCtx.drawImage(
+              sliceImg,
+              0, 0, sliceImg.naturalWidth, drawH,
+              0, 0, masterCanvas.width, drawH
+            );
+            maxDrawnBottomPx = Math.max(maxDrawnBottomPx, drawH);
+          }
+        } else {
+          const sx = Math.max(0, Math.round(cLeft * scaleX));
+          const sy = Math.max(0, Math.round(cTop * scaleY));
+          const sw = Math.max(1, Math.min(sliceImg.naturalWidth - sx, Math.round((cRight - cLeft) * scaleX)));
+          const destY = Math.round((cTop + actualScrollY) * scaleY);
+          const maxDestBottom = Math.round((totalHeight - belowH) * scaleY);
+          const remainingPx = Math.max(0, Math.min(masterCanvas.height, maxDestBottom) - destY);
+          const drawH = Math.max(0, Math.min(Math.round(cVisH * scaleY), sliceImg.naturalHeight - sy, remainingPx));
+          if (drawH > 0) {
+            masterCtx.drawImage(
+              sliceImg,
+              sx, sy, sw, drawH,
+              sx, destY, sw, drawH
+            );
+            maxDrawnBottomPx = Math.max(maxDrawnBottomPx, destY + drawH);
+          }
         }
 
         // After capturing top slice (y = 0), temporarily hide fixed/sticky headers so they don't repeat down the page
@@ -1042,27 +1270,52 @@
           const allEls = document.querySelectorAll('*');
           for (const el of allEls) {
             if (el === host || host.contains(el)) continue;
+            if (isElementTarget && (el === target.el || el.contains(target.el))) continue;
             const pos = getComputedStyle(el).position;
-            if (pos === 'fixed' || pos === 'sticky') {
-              hiddenStickyEls.push({ el, visibility: el.style.visibility });
-              el.style.visibility = 'hidden';
-            }
+            if (pos !== 'fixed' && pos !== 'sticky') continue;
+            const r = el.getBoundingClientRect();
+            if (r.width >= vw * 0.85 && r.height >= vh * 0.85) continue;
+            hiddenStickyEls.push({ el, visibility: el.style.visibility });
+            el.style.visibility = 'hidden';
           }
         }
       }
 
-      // Restore fixed/sticky elements and original scroll
-      for (const entry of hiddenStickyEls) {
-        entry.el.style.visibility = entry.visibility;
+      if (isElementTarget && belowH > 0 && uniqueSteps.length > 1 && lastSliceImg) {
+        const srcY = Math.round(cBottom * scaleY);
+        const srcH = Math.min(Math.round(belowH * scaleY), Math.max(0, lastSliceImg.naturalHeight - srcY));
+        const destH = Math.min(srcH, Math.max(0, masterCanvas.height - maxDrawnBottomPx));
+        if (destH > 0) {
+          masterCtx.drawImage(
+            lastSliceImg,
+            0, srcY, lastSliceImg.naturalWidth, destH,
+            0, maxDrawnBottomPx, masterCanvas.width, destH
+          );
+          maxDrawnBottomPx += destH;
+        }
       }
-      window.scrollTo(origX, origY);
-      document.documentElement.style.scrollBehavior = origScrollBehavior;
-      host.removeAttribute('data-capturing');
+
+      let outputMasterCanvas = masterCanvas;
+      if (maxDrawnBottomPx > 0 && maxDrawnBottomPx < masterCanvas.height - 2) {
+        const trimmedCanvas = document.createElement('canvas');
+        trimmedCanvas.width = masterCanvas.width;
+        trimmedCanvas.height = maxDrawnBottomPx;
+        trimmedCanvas.getContext('2d').drawImage(
+          masterCanvas,
+          0, 0, masterCanvas.width, maxDrawnBottomPx,
+          0, 0, masterCanvas.width, maxDrawnBottomPx
+        );
+        outputMasterCanvas = trimmedCanvas;
+      }
+
+      const finalCssHeight = Math.max(1, Math.round(outputMasterCanvas.height / scaleY));
+
+      restoreDOM();
 
       const selector = `${t('fullpageLabel')} • ${location.hostname || 'local'}`;
       const finalCanvas = state.infoEnabled
-        ? stampFooterOnCanvas(masterCanvas, selector, vw, totalHeight, scaleX, scaleY)
-        : masterCanvas;
+        ? stampFooterOnCanvas(outputMasterCanvas, selector, vw, finalCssHeight, scaleX, scaleY)
+        : outputMasterCanvas;
 
       const finalDataUrl = finalCanvas.toDataURL('image/png');
       const copied = await copyDataUrlToClipboard(finalDataUrl);
@@ -1073,7 +1326,7 @@
           dataUrl: finalDataUrl,
           selector,
           width: vw,
-          height: totalHeight,
+          height: finalCssHeight,
           mode: 'fullpage',
           infoEnabled: state.infoEnabled,
           pageUrl: location.href,
@@ -1086,7 +1339,7 @@
         syncUIState();
       }
 
-      const capNote = wasCapped ? t('toastCappedNote', [String(MAX_FULLPAGE_CSS_HEIGHT)]) : '';
+      const capNote = wasCapped ? t('toastCappedNote', [String(maxSafeCssHeight)]) : '';
       showToast(
         copied
           ? t('toastFullpageCopied', [capNote])
@@ -1095,14 +1348,10 @@
         false
       );
     } catch (err) {
-      for (const entry of hiddenStickyEls) {
-        entry.el.style.visibility = entry.visibility;
-      }
-      window.scrollTo(origX, origY);
-      document.documentElement.style.scrollBehavior = origScrollBehavior;
-      host.removeAttribute('data-capturing');
+      restoreDOM();
       showToast(t('toastFullpageError', [err?.message || String(err)]), null, true);
     } finally {
+      restoreDOM();
       state.isCapturingFullPage = false;
     }
   }
@@ -1243,11 +1492,24 @@
     return canvas;
   }
 
+  function dataUrlToBlob(dataUrl) {
+    const commaIdx = dataUrl.indexOf(',');
+    const header = commaIdx !== -1 ? dataUrl.slice(0, commaIdx) : '';
+    const base64 = commaIdx !== -1 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+    const mimeMatch = header.match(/data:([^;]+)/);
+    const mime = mimeMatch ? mimeMatch[1] : 'image/png';
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mime });
+  }
+
   async function copyDataUrlToClipboard(dataUrl) {
     try {
-      const resp = await fetch(dataUrl);
-      const blob = await resp.blob();
-      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+      const blob = dataUrlToBlob(dataUrl);
+      await navigator.clipboard.write([new ClipboardItem({ [blob.type || 'image/png']: blob })]);
       return true;
     } catch {
       return false;
@@ -1255,12 +1517,27 @@
   }
 
   function downloadDataUrl(dataUrl, filename) {
+    let href = dataUrl;
+    let objectUrl = null;
+    try {
+      const blob = dataUrlToBlob(dataUrl);
+      objectUrl = URL.createObjectURL(blob);
+      href = objectUrl;
+    } catch {
+      // Fallback to dataUrl if Blob conversion fails
+    }
+
     const a = document.createElement('a');
-    a.href = dataUrl;
+    a.href = href;
     a.download = filename;
-    document.body.appendChild(a);
+    a.style.display = 'none';
+    (shadow || document.body).appendChild(a);
     a.click();
     a.remove();
+
+    if (objectUrl) {
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
+    }
   }
 
   function buildFilename(item) {
